@@ -18,19 +18,70 @@
 #define ZIGBEE_RETRY_DELAY_US 10000000
 #define ZIGBEE_MAX_CHILDREN 10
 #define ZIGBEE_STATE_REPORT_DELAY_US 2000000
+#define ZIGBEE_STATE_REPORT_RETRY_DELAY_US 5000000
+#define ZIGBEE_STATE_REPORT_MAX_ATTEMPTS 3
 
 static const char *TAG = "LED_DIMMER";
 
 static esp_timer_handle_t rejoin_timer;
 static esp_timer_handle_t state_report_timer;
 static uint8_t retry_mode;
+static bool rejoin_pending;
+static bool state_report_pending;
+static uint8_t state_report_attempts;
+
+/* Timer state is accessed only while the Zigbee stack lock is held. */
+static void stop_timer(esp_timer_handle_t timer)
+{
+    esp_err_t result = esp_timer_stop(timer);
+    if (result != ESP_OK && result != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "Timer stop failed: %s", esp_err_to_name(result));
+    }
+}
+
+static bool restart_timer(esp_timer_handle_t timer, uint64_t delay)
+{
+    stop_timer(timer);
+    esp_err_t result = esp_timer_start_once(timer, delay);
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "Timer start failed: %s", esp_err_to_name(result));
+    }
+    return result == ESP_OK;
+}
+
+static void schedule_rejoin(uint8_t mode)
+{
+    retry_mode = mode;
+    rejoin_pending = restart_timer(rejoin_timer, ZIGBEE_RETRY_DELAY_US);
+}
+
+static void cancel_rejoin(void)
+{
+    rejoin_pending = false;
+    stop_timer(rejoin_timer);
+}
+
+static void start_commissioning(uint8_t mode)
+{
+    ezb_err_t result = ezb_bdb_start_top_level_commissioning(mode);
+    if (result != EZB_ERR_NONE) {
+        ESP_LOGW(TAG, "Commissioning request failed: 0x%04x", result);
+        schedule_rejoin(mode);
+    }
+}
 
 static void rejoin_timer_callback(void *arg)
 {
-    ESP_LOGI(TAG, "Retry Zigbee commissioning");
-
     esp_zigbee_lock_acquire(portMAX_DELAY);
-    (void)ezb_bdb_start_top_level_commissioning(retry_mode);
+
+    if (rejoin_pending) {
+        rejoin_pending = false;
+
+        ESP_LOGI(TAG, "Retry Zigbee commissioning");
+
+        start_commissioning(retry_mode);
+    }
+
     esp_zigbee_lock_release();
 }
 
@@ -40,31 +91,10 @@ static void init_rejoin_timer(void)
         .callback = rejoin_timer_callback,
         .name = "zigbee_rejoin",
     };
-
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &rejoin_timer));
 }
 
-static void schedule_rejoin(uint8_t mode)
-{
-    retry_mode = mode;
-
-    if (esp_timer_is_active(rejoin_timer)) {
-        ESP_ERROR_CHECK(esp_timer_stop(rejoin_timer));
-    }
-
-    ESP_ERROR_CHECK(
-        esp_timer_start_once(rejoin_timer, ZIGBEE_RETRY_DELAY_US)
-    );
-}
-
-static void cancel_rejoin(void)
-{
-    if (esp_timer_is_active(rejoin_timer)) {
-        ESP_ERROR_CHECK(esp_timer_stop(rejoin_timer));
-    }
-}
-
-static void report_attribute(uint16_t cluster_id, uint16_t attr_id)
+static bool report_attribute(uint16_t cluster_id, uint16_t attr_id)
 {
     const ezb_zcl_report_attr_cmd_t report = {
         .cmd_ctrl = {
@@ -82,33 +112,75 @@ static void report_attribute(uint16_t cluster_id, uint16_t attr_id)
             .attr_id = attr_id,
         },
     };
-
     ezb_err_t result = ezb_zcl_report_attr_cmd_req(&report);
-
     if (result == EZB_ERR_NONE) {
         ESP_LOGI(TAG, "Report requested: cluster 0x%04x, attr 0x%04x",
                  cluster_id, attr_id);
-    } else {
-        ESP_LOGW(TAG, "Report failed: cluster 0x%04x, attr 0x%04x, error 0x%04x",
-                 cluster_id, attr_id, result);
+        return true;
+    }
+    ESP_LOGW(TAG, "Report failed: cluster 0x%04x, attr 0x%04x, error 0x%04x",
+             cluster_id, attr_id, result);
+    return false;
+}
+
+static void synchronize_led_driver(void)
+{
+    ezb_zcl_attr_desc_t power_desc = ezb_zcl_get_attr_desc(
+        ESP_ZIGBEE_HA_DIMMABLE_LIGHT_EP_ID, EZB_ZCL_CLUSTER_ID_ON_OFF,
+        EZB_ZCL_CLUSTER_SERVER, EZB_ZCL_ATTR_ON_OFF_ON_OFF_ID,
+        EZB_ZCL_STD_MANUF_CODE
+    );
+    ezb_zcl_attr_desc_t level_desc = ezb_zcl_get_attr_desc(
+        ESP_ZIGBEE_HA_DIMMABLE_LIGHT_EP_ID, EZB_ZCL_CLUSTER_ID_LEVEL,
+        EZB_ZCL_CLUSTER_SERVER, EZB_ZCL_ATTR_LEVEL_CURRENT_LEVEL_ID,
+        EZB_ZCL_STD_MANUF_CODE
+    );
+    uint8_t power = 0;
+    uint8_t brightness = 0;
+    if (power_desc == EZB_INVALID_ZCL_ATTR_DESC ||
+        level_desc == EZB_INVALID_ZCL_ATTR_DESC ||
+        ezb_zcl_attr_desc_get_value(power_desc, &power) != EZB_ERR_NONE ||
+        ezb_zcl_attr_desc_get_value(level_desc, &brightness) != EZB_ERR_NONE) {
+        ESP_LOGW(TAG, "Cannot read light state");
+        return;
+    }
+    esp_err_t result = led_driver_set_state(power != 0, brightness);
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "LED synchronization failed: %s", esp_err_to_name(result));
     }
 }
 
 static void state_report_timer_callback(void *arg)
 {
-    ESP_LOGI(TAG, "Synchronize Zigbee light state");
+    ESP_LOGI(TAG, "State report timer fired");
 
     esp_zigbee_lock_acquire(portMAX_DELAY);
 
-    report_attribute(
-        EZB_ZCL_CLUSTER_ID_ON_OFF,
-        EZB_ZCL_ATTR_ON_OFF_ON_OFF_ID
-    );
+    if (state_report_pending) {
+        state_report_pending = false;
+        state_report_attempts++;
 
-    report_attribute(
-        EZB_ZCL_CLUSTER_ID_LEVEL,
-        EZB_ZCL_ATTR_LEVEL_CURRENT_LEVEL_ID
-    );
+        ESP_LOGI(TAG, "Synchronize Zigbee light state (attempt %u)",
+                 (unsigned)state_report_attempts);
+
+        bool power_ok = report_attribute(
+            EZB_ZCL_CLUSTER_ID_ON_OFF,
+            EZB_ZCL_ATTR_ON_OFF_ON_OFF_ID
+        );
+
+        bool level_ok = report_attribute(
+            EZB_ZCL_CLUSTER_ID_LEVEL,
+            EZB_ZCL_ATTR_LEVEL_CURRENT_LEVEL_ID
+        );
+
+        if ((!power_ok || !level_ok) &&
+            state_report_attempts < ZIGBEE_STATE_REPORT_MAX_ATTEMPTS) {
+            state_report_pending = restart_timer(
+                state_report_timer,
+                ZIGBEE_STATE_REPORT_RETRY_DELAY_US
+            );
+        }
+    }
 
     esp_zigbee_lock_release();
 }
@@ -119,29 +191,27 @@ static void init_state_report_timer(void)
         .callback = state_report_timer_callback,
         .name = "zigbee_state_report",
     };
-
-    ESP_ERROR_CHECK(
-        esp_timer_create(&timer_args, &state_report_timer)
-    );
+    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &state_report_timer));
 }
 
 static void cancel_state_report(void)
 {
-    if (esp_timer_is_active(state_report_timer)) {
-        ESP_ERROR_CHECK(esp_timer_stop(state_report_timer));
-    }
+    state_report_pending = false;
+    stop_timer(state_report_timer);
 }
 
 static void schedule_state_report(void)
 {
-    cancel_state_report();
+    state_report_attempts = 0;
 
-    ESP_ERROR_CHECK(
-        esp_timer_start_once(
-            state_report_timer,
-            ZIGBEE_STATE_REPORT_DELAY_US
-        )
+    state_report_pending = restart_timer(
+        state_report_timer,
+        ZIGBEE_STATE_REPORT_DELAY_US
     );
+
+    if (state_report_pending) {
+        ESP_LOGI(TAG, "State report scheduled");
+    }
 }
 
 static bool esp_zigbee_app_signal_handler(
@@ -155,7 +225,7 @@ static bool esp_zigbee_app_signal_handler(
     case EZB_ZDO_SIGNAL_SKIP_STARTUP:
         ESP_LOGI(TAG, "Initialize Zigbee stack");
 
-        (void)ezb_bdb_start_top_level_commissioning(
+        start_commissioning(
             EZB_BDB_MODE_INITIALIZATION
         );
         break;
@@ -175,11 +245,12 @@ static bool esp_zigbee_app_signal_handler(
                      factory_new ? "" : "non ");
 
             if (factory_new) {
-                (void)ezb_bdb_start_top_level_commissioning(
+                start_commissioning(
                     EZB_BDB_MODE_NETWORK_STEERING
                 );
             } else {
                 ESP_LOGI(TAG, "Device reboot");
+                synchronize_led_driver();
                 schedule_state_report();
             }
         } else {
@@ -200,6 +271,7 @@ static bool esp_zigbee_app_signal_handler(
             cancel_rejoin();
 
             ESP_LOGI(TAG, "Successfully joined Zigbee network");
+            synchronize_led_driver();
             schedule_state_report();
         } else {
             ESP_LOGW(TAG, "Network steering failed: 0x%02x", status);
@@ -215,8 +287,8 @@ static bool esp_zigbee_app_signal_handler(
             ezb_app_signal_get_params(app_signal);
 
         cancel_rejoin();
-        schedule_state_report();
-        
+        cancel_state_report();
+
         ESP_LOGI(TAG, "Left Zigbee network: type 0x%02x",
                  params->leave_type);
 
@@ -286,6 +358,9 @@ static void esp_zigbee_zcl_core_action_handler(
         break;
 
     case EZB_ZCL_CORE_DEFAULT_RSP_CB_ID: {
+        if (message == NULL) {
+            break;
+        }
         ezb_zcl_cmd_default_rsp_message_t *response = message;
 
         ESP_LOGI(TAG, "Received ZCL Default Response: status(0x%02x)",
@@ -322,16 +397,20 @@ static esp_err_t esp_zigbee_create_zha_dimmable_light_device(void)
             EZB_ZCL_CLUSTER_SERVER
         );
 
-    ezb_zcl_basic_cluster_desc_add_attr(
-        basic_desc,
-        EZB_ZCL_ATTR_BASIC_MANUFACTURER_NAME_ID,
-        (void *)ESP_MANUFACTURER_NAME
+    ESP_ERROR_CHECK(
+        ezb_zcl_basic_cluster_desc_add_attr(
+            basic_desc,
+            EZB_ZCL_ATTR_BASIC_MANUFACTURER_NAME_ID,
+            (void *)ESP_MANUFACTURER_NAME
+        )
     );
 
-    ezb_zcl_basic_cluster_desc_add_attr(
-        basic_desc,
-        EZB_ZCL_ATTR_BASIC_MODEL_IDENTIFIER_ID,
-        (void *)ESP_MODEL_IDENTIFIER
+    ESP_ERROR_CHECK(
+        ezb_zcl_basic_cluster_desc_add_attr(
+            basic_desc,
+            EZB_ZCL_ATTR_BASIC_MODEL_IDENTIFIER_ID,
+            (void *)ESP_MODEL_IDENTIFIER
+        )
     );
 
     ezb_zcl_cluster_desc_t level_desc =

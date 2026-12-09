@@ -1,5 +1,7 @@
 #pragma once
 
+#include "sdkconfig.h"
+
 #define ESP_ZIGBEE_HA_DIMMABLE_LIGHT_EP_ID 10
 
 #define ESP_MANUFACTURER_NAME "\x0B" "Zigbee Home"

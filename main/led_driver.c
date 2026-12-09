@@ -35,10 +35,14 @@ static uint16_t brightness_to_duty(uint8_t brightness)
     return duty > 0 ? duty : 1;
 }
 
-static esp_err_t led_driver_apply(void)
+esp_err_t led_driver_set_state(bool power, uint8_t brightness)
 {
-    uint16_t duty = led_power
-        ? brightness_to_duty(led_brightness)
+    if (brightness > LED_MAX_BRIGHTNESS) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    uint16_t duty = power
+        ? brightness_to_duty(brightness)
         : 0;
 
     ESP_RETURN_ON_ERROR(
@@ -52,6 +56,9 @@ static esp_err_t led_driver_apply(void)
         TAG,
         "Failed to update PWM duty"
     );
+
+    led_power = power;
+    led_brightness = brightness;
 
     ESP_LOGI(TAG, "Power: %s, brightness: %u, duty: %u",
              led_power ? "ON" : "OFF",
@@ -97,23 +104,15 @@ esp_err_t led_driver_init(void)
              LED_PWM_GPIO,
              (unsigned long)ledc_get_freq(LED_PWM_MODE, LED_PWM_TIMER));
 
-    return led_driver_apply();
+    return led_driver_set_state(led_power, led_brightness);
 }
 
 esp_err_t led_driver_set_power(bool power)
 {
-    led_power = power;
-
-    return led_driver_apply();
+    return led_driver_set_state(power, led_brightness);
 }
 
 esp_err_t led_driver_set_brightness(uint8_t brightness)
 {
-    if (brightness > LED_MAX_BRIGHTNESS) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    led_brightness = brightness;
-
-    return led_driver_apply();
+    return led_driver_set_state(led_power, brightness);
 }
