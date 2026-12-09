@@ -1,0 +1,69 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Directory metadata
+.directory
+
+# Temporary files
+*~
+*.swp
+*.swo
+*.bak
+*.tmp
+*.log
+
+# Build artifacts
+build/
+*.o
+*.a
+*.out
+*.exe
+*.bin
+*.elf
+*.map
+flasher_args.json
+
+# ESP-IDF
+/sdkconfig
+/sdkconfig.old
+managed_components/
+components/.idf/
+.espressif/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+install_manifest.txt
+CTestTestfile.cmake
+
+# Python
+*.pyc
+*.pyo
+*.pyd
+__pycache__/
+*.egg-info/
+dist/
+venv/
+.venv/
+env/
+
+# Language servers
+.clangd
+.ccls-cache/
+compile_commands.json
+
+# IDE and development environment
+/.vscode/
+/.devcontainer/
+*.user
+*.workspace
+*.suo
+*.sln.docstates
